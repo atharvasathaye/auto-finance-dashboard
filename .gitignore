@@ -1,0 +1,21 @@
+# Ignore Python cache
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# Data files (these will be large XML/CSV files that shouldn't be in Git)
+data/
+*.xml
+*.csv
+*.db
+*.sqlite
+
+# Power BI temp files
+*.pbix.temp
+
+# Excel temp files
+~$*.xlsx
