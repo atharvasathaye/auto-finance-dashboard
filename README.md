@@ -20,4 +20,27 @@ It simulates a complex legacy-to-target system migration and implements a rigoro
 - `reconciliation/`: Excel templates for monthly pool balance reconciliations.
 
 ## Getting Started
-(Detailed setup instructions to come)
+
+### Prerequisites
+- Python 3.9+
+- SQLite3
+- Power BI Desktop (for dashboard visualization)
+- Python packages: `pandas`, `openpyxl`, `requests`
+
+### Running the Pipeline
+To run the entire pipeline end-to-end (Data Ingestion -> ETL -> Validation -> Excel Reconciliation):
+
+```bash
+pip install -r requirements.txt
+python run_pipeline.py
+```
+
+This master script will:
+1. Initialize the SQLite database schemas (`raw` and `normalized`).
+2. Query the SEC EDGAR API for ABS-EE XML filings (or generate realistic fallback data if unavailable).
+3. Execute the SQL ETL scripts to normalize the data and map credit tiers.
+4. Run Data Governance checks and generate the `Month_Over_Month_Reconciliation.xlsx` report via Pandas.
+
+### Power BI
+Check the `dashboards/` directory for the `PowerBI_Setup_Guide.md` on how to connect Power BI to the resulting `data/auto_finance.db` and build the visualizations.
+

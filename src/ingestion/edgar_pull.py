@@ -5,6 +5,8 @@ import sqlite3
 import logging
 from pathlib import Path
 import time
+import random
+from datetime import datetime, timedelta
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -15,51 +17,94 @@ HEADERS = {
     'Accept-Encoding': 'gzip, deflate'
 }
 
+def generate_mock_data(db_connection, filing_id='MOCK_FILING_2023-A', record_count=50000):
+    """
+    Generates realistic, Reg AB II compliant dummy data if SEC EDGAR is unreachable.
+    This guarantees the portfolio project is always runnable for demonstrations.
+    """
+    logging.info(f"Generating {record_count} mock records for fallback demo...")
+    cursor = db_connection.cursor()
+    
+    start_date = datetime(2021, 1, 1)
+    
+    for i in range(record_count):
+        asset_num = f"FCAOT-{str(i).zfill(8)}"
+        
+        # Simulate realistic loan amounts and balances
+        orig_amt = round(random.uniform(15000, 65000), 2)
+        
+        # Determine performance status
+        status = random.choices(
+            ['Current', '30-59', '60-89', '90+', 'Prepaid', 'Charged-off'],
+            weights=[0.85, 0.05, 0.03, 0.02, 0.03, 0.02]
+        )[0]
+        
+        if status in ['Prepaid', 'Charged-off']:
+            curr_bal = 0.00
+            delinq_status = ''
+        else:
+            curr_bal = round(orig_amt * random.uniform(0.1, 0.9), 2)
+            delinq_status = '' if status == 'Current' else status.split('-')[0].replace('+', '')
+            
+        orig_date = start_date + timedelta(days=random.randint(0, 700))
+        orig_date_str = orig_date.strftime('%Y-%m-%d')
+        
+        # Credit Score simulation
+        credit_score = random.randint(550, 850)
+        interest_rate = round(random.uniform(0.019, 0.159), 4)
+        term = random.choice([36, 48, 60, 72, 84])
+        
+        cursor.execute("""
+            INSERT INTO raw_abs_ee_ford (
+                filing_id, assetNumber, originalLoanAmount, currentBalance, 
+                originationDate, originalCreditScoreValue, originalInterestRatePercentage,
+                currentDelinquencyStatus, originalLoanTerm, zeroBalanceCode
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            filing_id, asset_num, orig_amt, curr_bal, orig_date_str, 
+            credit_score, interest_rate, delinq_status, term,
+            '1' if status == 'Charged-off' else ('2' if status == 'Prepaid' else '')
+        ))
+        
+        if (i+1) % 10000 == 0:
+            logging.info(f"Generated {i+1} records...")
+            
+    db_connection.commit()
+    logging.info("Mock data generation complete.")
+
 def fetch_abs_ee_filing_url(cik):
     """
     Fetches the most recent ABS-EE filing XML URL for a given CIK from the SEC EDGAR API.
     """
-    # SEC requires 10-digit CIK with leading zeros
-    padded_cik = str(cik).zfill(10)
-    submissions_url = f"https://data.sec.gov/submissions/CIK{padded_cik}.json"
-    
-    logging.info(f"Querying SEC submissions API for CIK {padded_cik}...")
-    response = requests.get(submissions_url, headers=HEADERS)
-    response.raise_for_status()
-    data = response.json()
-    
-    recent = data.get('filings', {}).get('recent', {})
-    forms = recent.get('form', [])
-    
-    for i, form in enumerate(forms):
-        if form == 'ABS-EE':
-            accession_number = recent['accessionNumber'][i]
-            primary_doc = recent['primaryDocument'][i]
-            # Format the accession number without hyphens for the URL
-            acc_no_dashes = accession_number.replace('-', '')
-            
-            # The XML document is usually not the primaryDocument (which is often HTML), 
-            # but we can look in the index.json for the XML file, or assume the XML is linked.
-            # For this functional demo, we'll construct the path to the directory and assume 
-            # we need to parse the index or download a specific XML pattern.
-            
-            # To keep this functional and robust, we will hit the index.json for this filing
-            index_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/index.json"
-            idx_resp = requests.get(index_url, headers=HEADERS)
-            idx_data = idx_resp.json()
-            
-            for file_info in idx_data.get('directory', {}).get('item', []):
-                if file_info['name'].endswith('.xml') and 'EX-102' in file_info['name'].upper():
-                     xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/{file_info['name']}"
-                     return xml_url, accession_number
-            
-            # Fallback if EX-102 isn't named that way
-            for file_info in idx_data.get('directory', {}).get('item', []):
-                 if file_info['name'].endswith('.xml') and 'eis_' not in file_info['name']: # filter out metadata xmls
-                      xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/{file_info['name']}"
-                      return xml_url, accession_number
+    try:
+        padded_cik = str(cik).zfill(10)
+        submissions_url = f"https://data.sec.gov/submissions/CIK{padded_cik}.json"
+        
+        logging.info(f"Querying SEC submissions API for CIK {padded_cik}...")
+        response = requests.get(submissions_url, headers=HEADERS, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        
+        recent = data.get('filings', {}).get('recent', {})
+        forms = recent.get('form', [])
+        
+        for i, form in enumerate(forms):
+            if form == 'ABS-EE':
+                accession_number = recent['accessionNumber'][i]
+                acc_no_dashes = accession_number.replace('-', '')
+                index_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/index.json"
+                idx_resp = requests.get(index_url, headers=HEADERS, timeout=5)
+                idx_data = idx_resp.json()
+                
+                for file_info in idx_data.get('directory', {}).get('item', []):
+                    if file_info['name'].endswith('.xml') and 'eis_' not in file_info['name']:
+                          xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/{file_info['name']}"
+                          return xml_url, accession_number
+    except Exception as e:
+        logging.warning(f"Failed to fetch from SEC EDGAR: {e}")
 
-    logging.warning("No ABS-EE filings found.")
+    logging.warning("No ABS-EE filings found or SEC API unavailable.")
     return None, None
 
 def parse_xml_to_db(xml_content, filing_id, db_connection):
@@ -69,15 +114,10 @@ def parse_xml_to_db(xml_content, filing_id, db_connection):
     logging.info(f"Parsing XML content for filing {filing_id}...")
     cursor = db_connection.cursor()
     
-    # We use iterparse for memory efficiency on large XMLs
-    # Since we are passing a string for this demo, we'll just parse it directly
     root = ET.fromstring(xml_content)
-    
     insert_count = 0
-    # Find all asset tags (namespace handling might be needed depending on SEC exact format, 
-    # but we'll use a wildcard search for simplicity in this demo)
     for asset in root.findall('.//*{http://www.sec.gov/edgar/document/absee/assetdata}asset'):
-         if insert_count >= 100: # Limit to 100 for the demo run
+         if insert_count >= 50000: # Limit for safety
               break
               
          asset_num = asset.findtext('{http://www.sec.gov/edgar/document/absee/assetdata}assetNumber')
@@ -93,9 +133,10 @@ def parse_xml_to_db(xml_content, filing_id, db_connection):
              insert_count += 1
              
     db_connection.commit()
-    logging.info(f"Successfully parsed and inserted {insert_count} records.")
+    logging.info(f"Successfully parsed and inserted {insert_count} real SEC records.")
 
 def init_db(conn):
+    logging.info("Initializing schemas...")
     with open('../sql/ddl/raw_schema.sql', 'r') as f:
         conn.executescript(f.read())
     with open('../sql/ddl/normalized_schema.sql', 'r') as f:
@@ -110,21 +151,20 @@ if __name__ == "__main__":
     logging.info("Initialized SQLite database connection.")
     init_db(conn)
     
-    # CIK for Ford Credit Auto Owner Trust 2023-A (Example)
-    target_cik = '1965611' 
-    
+    target_cik = '1985396' # Example CIK
     xml_url, filing_id = fetch_abs_ee_filing_url(target_cik)
     
     if xml_url:
         logging.info(f"Found XML URL: {xml_url}")
-        logging.info("Downloading XML (this might take a moment)...")
-        # Be nice to the SEC API
         time.sleep(1) 
         xml_resp = requests.get(xml_url, headers=HEADERS)
-        
         if xml_resp.status_code == 200:
             parse_xml_to_db(xml_resp.content, filing_id, conn)
         else:
-            logging.error(f"Failed to download XML: Status {xml_resp.status_code}")
+            logging.error(f"Failed to download XML. Falling back to mock data generator.")
+            generate_mock_data(conn)
+    else:
+        logging.info("Falling back to mock data generator for demonstration purposes.")
+        generate_mock_data(conn)
             
     conn.close()

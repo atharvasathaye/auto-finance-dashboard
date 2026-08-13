@@ -40,6 +40,6 @@ CREATE TABLE IF NOT EXISTS normalized_portfolio (
 );
 
 -- Indexing for dashboard performance
-CREATE INDEX idx_portfolio_issuer ON normalized_portfolio(issuer_name, trust_name);
-CREATE INDEX idx_portfolio_period ON normalized_portfolio(reporting_period_date);
-CREATE INDEX idx_portfolio_asset ON normalized_portfolio(asset_number);
+CREATE INDEX IF NOT EXISTS idx_portfolio_issuer ON normalized_portfolio(issuer_name, trust_name);
+CREATE INDEX IF NOT EXISTS idx_portfolio_period ON normalized_portfolio(reporting_period_date);
+CREATE INDEX IF NOT EXISTS idx_portfolio_asset ON normalized_portfolio(asset_number);
