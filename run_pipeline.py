@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import logging
 from pathlib import Path
 import sqlite3
@@ -10,7 +11,7 @@ def run_script(script_path, cwd):
     """Helper to run a python script and stream output."""
     logging.info(f"--- Running {script_path} ---")
     try:
-        subprocess.run(['python', script_path], cwd=cwd, check=True)
+        subprocess.run([sys.executable, script_path], cwd=cwd, check=True)
     except subprocess.CalledProcessError as e:
         logging.error(f"Script {script_path} failed with error code {e.returncode}")
         raise
@@ -18,8 +19,8 @@ def run_script(script_path, cwd):
 def run_sql_script(db_path, sql_path):
     """Helper to execute a SQL script file against the SQLite DB."""
     logging.info(f"--- Executing SQL script {sql_path} ---")
+    conn = sqlite3.connect(db_path)
     try:
-        conn = sqlite3.connect(db_path)
         with open(sql_path, 'r') as f:
             conn.executescript(f.read())
         conn.commit()

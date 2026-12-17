@@ -1,5 +1,8 @@
 -- Maps raw Ford Credit data into the normalized target schema.
 -- Includes logic to handle missing values, date parsing, and credit tier bucketing.
+-- The target table is rebuilt from raw on every run, so reruns never duplicate rows.
+
+DELETE FROM normalized_portfolio;
 
 INSERT INTO normalized_portfolio (
     filing_id,
@@ -18,6 +21,7 @@ INSERT INTO normalized_portfolio (
     delinquency_bucket,
     zero_balance_code,
     zero_balance_date,
+    actual_loss_amount,
     is_lease
 )
 SELECT 
@@ -46,10 +50,7 @@ SELECT
     CAST(currentBalance AS DECIMAL(15,2)),
     
     -- Map Delinquency
-    CASE 
-        WHEN currentDelinquencyStatus = '' THEN 0
-        ELSE CAST(currentDelinquencyStatus AS INTEGER)
-    END as days_past_due,
+    CAST(COALESCE(NULLIF(currentDelinquencyStatus, ''), '0') AS INTEGER) as days_past_due,
     
     CASE
         WHEN CAST(currentDelinquencyStatus AS INTEGER) >= 90 THEN '90+'
@@ -60,5 +61,6 @@ SELECT
     
     zeroBalanceCode,
     DATE(zeroBalanceEffectiveDate),
+    CAST(NULLIF(chargedoffPrincipalAmount, '') AS DECIMAL(15,2)),
     0 as is_lease -- Assuming this table is for loan trusts, not lease trusts
 FROM raw_abs_ee_ford;

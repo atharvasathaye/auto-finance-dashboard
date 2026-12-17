@@ -32,3 +32,26 @@ def test_vw_reconciliation_mom_view(db_conn):
     cursor.execute("SELECT * FROM vw_reconciliation_mom")
     row = cursor.fetchone()
     assert row is not None, "vw_reconciliation_mom should return reconciliation metrics"
+
+
+def test_rerun_does_not_duplicate(db_conn):
+    raw = db_conn.execute("SELECT COUNT(*) FROM raw_abs_ee_ford").fetchone()[0]
+    norm = db_conn.execute("SELECT COUNT(*) FROM normalized_portfolio").fetchone()[0]
+    dupes = db_conn.execute(
+        "SELECT COUNT(*) FROM (SELECT asset_number, reporting_period_date FROM normalized_portfolio "
+        "GROUP BY 1, 2 HAVING COUNT(*) > 1)").fetchone()[0]
+    assert raw == norm and dupes == 0
+
+
+def test_pool_balance_rolls_forward(db_conn):
+    rows = db_conn.execute(
+        "SELECT reporting_period_date, unexplained_change FROM vw_reconciliation_mom "
+        "WHERE prior_pool_balance IS NOT NULL").fetchall()
+    assert rows, "need at least two reporting periods"
+    assert all(abs(diff) < 0.05 for _, diff in rows), rows
+
+
+def test_every_period_has_a_date(db_conn):
+    missing = db_conn.execute(
+        "SELECT COUNT(*) FROM normalized_portfolio WHERE reporting_period_date IS NULL").fetchone()[0]
+    assert missing == 0
