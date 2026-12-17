@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS raw_abs_ee_ford (
     currentDelinquencyStatus TEXT,
     zeroBalanceCode TEXT,
     zeroBalanceEffectiveDate TEXT,
+    chargedoffPrincipalAmount TEXT,
     load_timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 

@@ -1,170 +1,222 @@
-import requests
-import json
-import xml.etree.ElementTree as ET
-import sqlite3
 import logging
-from pathlib import Path
-import time
+import os
 import random
-from datetime import datetime, timedelta
+import sqlite3
+import time
+import xml.etree.ElementTree as ET
+from datetime import date, datetime
+from io import BytesIO
+from pathlib import Path
 
-# Configure logging
+import requests
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# SEC EDGAR requires a User-Agent header in the format: CompanyName ContactEmail
+# SEC EDGAR asks for a User-Agent naming the requester and a contact address.
+# Set SEC_USER_AGENT to your own "Name email" to pull real filings.
 HEADERS = {
-    'User-Agent': 'PortfolioProject user@example.com',
-    'Accept-Encoding': 'gzip, deflate'
+    'User-Agent': os.environ.get('SEC_USER_AGENT', 'PortfolioProject user@example.com'),
+    'Accept-Encoding': 'gzip, deflate',
 }
 
-def generate_mock_data(db_connection, filing_id='MOCK_FILING_2023-A', record_count=50000):
+MAX_RECORDS = 50000
+
+RAW_FIELDS = [
+    'assetNumber', 'reportingPeriodBeginningDate', 'reportingPeriodEndingDate',
+    'originatorName', 'originationDate', 'originalLoanAmount', 'originalLoanTerm',
+    'loanMaturityDate', 'originalInterestRatePercentage', 'originalCreditScoreName',
+    'originalCreditScoreValue', 'currentBalance', 'currentDelinquencyStatus',
+    'zeroBalanceCode', 'zeroBalanceEffectiveDate', 'chargedoffPrincipalAmount',
+]
+# Fields filed as dates. EDGAR uses MM-DD-YYYY or MM/YYYY; the database stores ISO dates.
+DATE_FIELDS = {'reportingPeriodBeginningDate', 'reportingPeriodEndingDate', 'originationDate',
+               'loanMaturityDate', 'zeroBalanceEffectiveDate'}
+# EDGAR XML tag for each raw column, where the two differ.
+XML_TAGS = {'currentBalance': 'reportingPeriodActualEndBalanceAmount',
+            'zeroBalanceCode': 'zeroBalanceCode',
+            'chargedoffPrincipalAmount': 'chargedoffPrincipalAmount'}
+
+
+def to_iso_date(value):
+    """Convert EDGAR date strings (MM-DD-YYYY, MM/DD/YYYY, MM/YYYY, YYYY-MM-DD) to YYYY-MM-DD."""
+    if not value:
+        return value
+    value = value.strip()
+    for fmt in ('%Y-%m-%d', '%m-%d-%Y', '%m/%d/%Y', '%m/%Y', '%m-%Y'):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return value
+
+
+def insert_rows(conn, filing_id, rows):
+    cols = ['filing_id'] + RAW_FIELDS
+    sql = f"INSERT INTO raw_abs_ee_ford ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})"
+    conn.executemany(sql, ([filing_id] + [r.get(c) for c in RAW_FIELDS] for r in rows))
+    conn.commit()
+
+
+def month_end(year, month):
+    nxt = date(year + month // 12, month % 12 + 1, 1)
+    return date.fromordinal(nxt.toordinal() - 1)
+
+
+def generate_mock_data(conn, filing_id='MOCK_FILING_2023-A', loan_count=20000, periods=6, seed=42):
     """
-    Generates realistic, Reg AB II compliant dummy data if SEC EDGAR is unreachable.
-    This guarantees the portfolio project is always runnable for demonstrations.
+    Generates a Reg AB II style loan tape for one pool over several monthly reporting periods,
+    for demos when SEC EDGAR is unreachable. Balances amortize on schedule; each month some
+    loans prepay or charge off, appear once with a zero balance and code, then leave the tape.
     """
-    logging.info(f"Generating {record_count} mock records for fallback demo...")
-    cursor = db_connection.cursor()
-    
-    start_date = datetime(2021, 1, 1)
-    
-    for i in range(record_count):
-        asset_num = f"FCAOT-{str(i).zfill(8)}"
-        
-        # Simulate realistic loan amounts and balances
-        orig_amt = round(random.uniform(15000, 65000), 2)
-        
-        # Determine performance status
-        status = random.choices(
-            ['Current', '30-59', '60-89', '90+', 'Prepaid', 'Charged-off'],
-            weights=[0.85, 0.05, 0.03, 0.02, 0.03, 0.02]
-        )[0]
-        
-        if status in ['Prepaid', 'Charged-off']:
-            curr_bal = 0.00
-            delinq_status = ''
-        else:
-            curr_bal = round(orig_amt * random.uniform(0.1, 0.9), 2)
-            delinq_status = '' if status == 'Current' else status.split('-')[0].replace('+', '')
-            
-        orig_date = start_date + timedelta(days=random.randint(0, 700))
-        orig_date_str = orig_date.strftime('%Y-%m-%d')
-        
-        # Credit Score simulation
-        credit_score = random.randint(550, 850)
-        interest_rate = round(random.uniform(0.019, 0.159), 4)
-        term = random.choice([36, 48, 60, 72, 84])
-        
-        cursor.execute("""
-            INSERT INTO raw_abs_ee_ford (
-                filing_id, assetNumber, originalLoanAmount, currentBalance, 
-                originationDate, originalCreditScoreValue, originalInterestRatePercentage,
-                currentDelinquencyStatus, originalLoanTerm, zeroBalanceCode
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            filing_id, asset_num, orig_amt, curr_bal, orig_date_str, 
-            credit_score, interest_rate, delinq_status, term,
-            '1' if status == 'Charged-off' else ('2' if status == 'Prepaid' else '')
-        ))
-        
-        if (i+1) % 10000 == 0:
-            logging.info(f"Generated {i+1} records...")
-            
-    db_connection.commit()
-    logging.info("Mock data generation complete.")
+    logging.info(f"Generating {loan_count} mock loans over {periods} monthly periods...")
+    rng = random.Random(seed)
+    loans = []
+    for i in range(loan_count):
+        amount = round(rng.uniform(15000, 65000), 2)
+        rate = round(rng.uniform(0.019, 0.159), 4)
+        term = rng.choice([36, 48, 60, 72, 84])
+        r = rate / 12
+        payment = amount * r / (1 - (1 + r) ** -term)
+        age = rng.randint(6, 24)  # months seasoned at the first reporting period
+        balance = amount * (1 + r) ** age - payment * ((1 + r) ** age - 1) / r
+        loans.append({
+            'assetNumber': f"FCAOT-{str(i).zfill(8)}",
+            'originatorName': 'Ford Motor Credit Company LLC',
+            'originationDate': date(2023, 1, 1).replace(month=1 + (i % 12)).isoformat(),
+            'originalLoanAmount': amount, 'originalLoanTerm': term,
+            'originalInterestRatePercentage': rate,
+            'originalCreditScoreName': 'FICO', 'originalCreditScoreValue': rng.randint(550, 850),
+            'rate': r, 'payment': payment, 'balance': max(balance, 0.0), 'dpd': 0,
+        })
+
+    total = 0
+    for p in range(periods):
+        year, month = 2025 + (p // 12), 1 + (p % 12)
+        begin, end = date(year, month, 1).isoformat(), month_end(year, month).isoformat()
+        rows, survivors = [], []
+        for ln in loans:
+            interest = ln['balance'] * ln['rate']
+            new_balance = max(ln['balance'] - (ln['payment'] - interest), 0.0)
+            event = rng.random()
+            zero_code, loss = '', ''
+            if ln['dpd'] >= 90 and event < 0.35:
+                zero_code, loss, new_balance = '4', round(ln['balance'] * 0.55, 2), 0.0
+            elif event < 0.015 or new_balance < 1:
+                zero_code, new_balance = '1', 0.0
+            if not zero_code:
+                roll = rng.random()
+                if ln['dpd'] == 0:
+                    ln['dpd'] = 30 if roll < 0.03 else 0
+                else:
+                    ln['dpd'] = min(ln['dpd'] + 30, 120) if roll < 0.45 else (0 if roll < 0.8 else ln['dpd'])
+            rows.append({
+                **{k: ln[k] for k in ('assetNumber', 'originatorName', 'originationDate',
+                                      'originalLoanAmount', 'originalLoanTerm',
+                                      'originalInterestRatePercentage', 'originalCreditScoreName',
+                                      'originalCreditScoreValue')},
+                'reportingPeriodBeginningDate': begin, 'reportingPeriodEndingDate': end,
+                'currentBalance': round(new_balance, 2),
+                'currentDelinquencyStatus': '' if zero_code else ln['dpd'],
+                'zeroBalanceCode': zero_code,
+                'zeroBalanceEffectiveDate': end if zero_code else '',
+                'chargedoffPrincipalAmount': loss,
+            })
+            if not zero_code:
+                ln['balance'] = new_balance
+                survivors.append(ln)
+        insert_rows(conn, filing_id, rows)
+        total += len(rows)
+        logging.info(f"Period ending {end}: {len(rows)} loans on tape, {len(rows) - len(survivors)} paid off or charged off")
+        loans = survivors
+    logging.info(f"Mock data generation complete: {total} rows.")
+
 
 def fetch_abs_ee_filing_url(cik):
-    """
-    Fetches the most recent ABS-EE filing XML URL for a given CIK from the SEC EDGAR API.
-    """
+    """Finds the newest ABS-EE filing for a CIK and returns its asset data (EX-102) XML URL."""
     try:
         padded_cik = str(cik).zfill(10)
         submissions_url = f"https://data.sec.gov/submissions/CIK{padded_cik}.json"
-        
         logging.info(f"Querying SEC submissions API for CIK {padded_cik}...")
-        response = requests.get(submissions_url, headers=HEADERS, timeout=5)
+        response = requests.get(submissions_url, headers=HEADERS, timeout=30)
         response.raise_for_status()
-        data = response.json()
-        
-        recent = data.get('filings', {}).get('recent', {})
-        forms = recent.get('form', [])
-        
-        for i, form in enumerate(forms):
-            if form == 'ABS-EE':
-                accession_number = recent['accessionNumber'][i]
-                acc_no_dashes = accession_number.replace('-', '')
-                index_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/index.json"
-                idx_resp = requests.get(index_url, headers=HEADERS, timeout=5)
-                idx_data = idx_resp.json()
-                
-                for file_info in idx_data.get('directory', {}).get('item', []):
-                    if file_info['name'].endswith('.xml') and 'eis_' not in file_info['name']:
-                          xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc_no_dashes}/{file_info['name']}"
-                          return xml_url, accession_number
+        recent = response.json().get('filings', {}).get('recent', {})
+        for i, form in enumerate(recent.get('form', [])):
+            if form != 'ABS-EE':
+                continue
+            accession_number = recent['accessionNumber'][i]
+            acc_no_dashes = accession_number.replace('-', '')
+            base = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_no_dashes}"
+            idx_resp = requests.get(f"{base}/index.json", headers=HEADERS, timeout=30)
+            idx_resp.raise_for_status()
+            names = [f['name'] for f in idx_resp.json().get('directory', {}).get('item', [])]
+            xmls = [n for n in names if n.lower().endswith('.xml') and n != 'primary_doc.xml']
+            # The asset-level data is exhibit 102; exhibit 103 is the asset related document.
+            xmls.sort(key=lambda n: ('102' not in n, n))
+            if xmls:
+                return f"{base}/{xmls[0]}", accession_number
     except Exception as e:
         logging.warning(f"Failed to fetch from SEC EDGAR: {e}")
-
     logging.warning("No ABS-EE filings found or SEC API unavailable.")
     return None, None
 
-def parse_xml_to_db(xml_content, filing_id, db_connection):
-    """
-    Parses the ABS-EE XML content and inserts into the SQLite database.
-    """
-    logging.info(f"Parsing XML content for filing {filing_id}...")
-    cursor = db_connection.cursor()
-    
-    root = ET.fromstring(xml_content)
-    insert_count = 0
-    for asset in root.findall('.//*{http://www.sec.gov/edgar/document/absee/assetdata}asset'):
-         if insert_count >= 50000: # Limit for safety
-              break
-              
-         asset_num = asset.findtext('{http://www.sec.gov/edgar/document/absee/assetdata}assetNumber')
-         orig_amt = asset.findtext('{http://www.sec.gov/edgar/document/absee/assetdata}originalLoanAmount')
-         curr_bal = asset.findtext('{http://www.sec.gov/edgar/document/absee/assetdata}currentBalance')
-         orig_date = asset.findtext('{http://www.sec.gov/edgar/document/absee/assetdata}originationDate')
-         
-         if asset_num:
-             cursor.execute("""
-                 INSERT INTO raw_abs_ee_ford (filing_id, assetNumber, originalLoanAmount, currentBalance, originationDate)
-                 VALUES (?, ?, ?, ?, ?)
-             """, (filing_id, asset_num, orig_amt, curr_bal, orig_date))
-             insert_count += 1
-             
-    db_connection.commit()
-    logging.info(f"Successfully parsed and inserted {insert_count} real SEC records.")
 
-def init_db(conn):
+def parse_xml_to_db(xml_content, filing_id, conn):
+    """Streams ABS-EE asset records into raw_abs_ee_ford. Returns the number of records loaded."""
+    logging.info(f"Parsing XML content for filing {filing_id}...")
+    rows = []
+    for _, elem in ET.iterparse(BytesIO(xml_content), events=('end',)):
+        if not elem.tag.endswith('}assets') and not elem.tag.endswith('}asset'):
+            continue
+        ns = elem.tag[:elem.tag.index('}') + 1]
+        row = {}
+        for field in RAW_FIELDS:
+            node = elem.find(f'.//{ns}{XML_TAGS.get(field, field)}')
+            value = node.text if node is not None else None
+            row[field] = to_iso_date(value) if field in DATE_FIELDS else value
+        elem.clear()
+        if row['assetNumber']:
+            rows.append(row)
+        if len(rows) >= MAX_RECORDS:
+            break
+    insert_rows(conn, filing_id, rows)
+    logging.info(f"Successfully parsed and inserted {len(rows)} real SEC records.")
+    return len(rows)
+
+
+def init_db(conn, sql_dir):
     logging.info("Initializing schemas...")
-    with open('../sql/ddl/raw_schema.sql', 'r') as f:
-        conn.executescript(f.read())
-    with open('../sql/ddl/normalized_schema.sql', 'r') as f:
-        conn.executescript(f.read())
+    for name in ('raw_schema.sql', 'normalized_schema.sql'):
+        conn.executescript((sql_dir / name).read_text())
+    # Each run reloads the raw tape, so reruns never stack duplicate records.
+    conn.execute("DELETE FROM raw_abs_ee_ford")
     conn.commit()
 
+
 if __name__ == "__main__":
-    db_path = Path('../../data/auto_finance.db')
+    here = Path(__file__).resolve().parent
+    db_path = here.parent.parent / 'data' / 'auto_finance.db'
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    
+    # The database is a build output: rebuild it from scratch so schema changes always apply.
+    db_path.unlink(missing_ok=True)
+
     conn = sqlite3.connect(db_path)
     logging.info("Initialized SQLite database connection.")
-    init_db(conn)
-    
-    target_cik = '1985396' # Example CIK
-    xml_url, filing_id = fetch_abs_ee_filing_url(target_cik)
-    
-    if xml_url:
-        logging.info(f"Found XML URL: {xml_url}")
-        time.sleep(1) 
-        xml_resp = requests.get(xml_url, headers=HEADERS)
-        if xml_resp.status_code == 200:
-            parse_xml_to_db(xml_resp.content, filing_id, conn)
-        else:
-            logging.error(f"Failed to download XML. Falling back to mock data generator.")
-            generate_mock_data(conn)
-    else:
+    init_db(conn, here.parent / 'sql' / 'ddl')
+
+    target_cik = os.environ.get('ABS_EE_CIK', '1985396')
+    loaded = 0
+    if os.environ.get('OFFLINE') != '1':
+        xml_url, filing_id = fetch_abs_ee_filing_url(target_cik)
+        if xml_url:
+            logging.info(f"Found XML URL: {xml_url}")
+            time.sleep(1)
+            try:
+                xml_resp = requests.get(xml_url, headers=HEADERS, timeout=300)
+                xml_resp.raise_for_status()
+                loaded = parse_xml_to_db(xml_resp.content, filing_id, conn)
+            except Exception as e:
+                logging.error(f"Failed to download or parse XML: {e}")
+    if not loaded:
         logging.info("Falling back to mock data generator for demonstration purposes.")
         generate_mock_data(conn)
-            
     conn.close()
