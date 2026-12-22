@@ -1,49 +1,61 @@
-# Captive Auto Finance Portfolio Performance Dashboard
+# Auto Finance Securitization Pipeline
 
-## Overview
-This project is an end-to-end data pipeline and analytics dashboard designed to track loan-level auto and equipment finance securitizations (Reg AB II) using publicly available SEC EDGAR ABS-EE filings. 
+Loan-level data from Ford Credit auto loan securitizations (SEC EDGAR ABS-EE filings), loaded into SQLite, mapped to a normalized schema, checked for data quality and reconciled month over month, with a Power BI build guide for the reporting layer.
 
-It simulates a complex legacy-to-target system migration and implements a rigorous data governance framework for a multi-billion dollar auto loan portfolio.
+<!-- Visuals to add:
+     1. docs/images/powerbi_overview.png    - delinquency and pool balance page in Power BI
+     2. docs/images/reconciliation_xlsx.png - Month_Over_Month_Reconciliation.xlsx with the unexplained_change column
+-->
 
-## Data
-All inputs are public SEC EDGAR ABS-EE filings; no employer or client data is used. If EDGAR can't be reached, `src/ingestion/edgar_pull.py` loads 50,000 mock loan records under the filing ID `MOCK_FILING_2023-A` so the pipeline still runs end to end. Check that filing ID before reading any figure as real issuer data.
+## Business problem
 
-## Architecture
-- **Data Ingestion (Python):** Scripts to query the SEC EDGAR API, parse multi-gigabyte XML datasets, and load raw loan-level data into a SQL database.
-- **Data Mapping & Normalization (SQL):** Complex ETL processes to manage schema drift across 4 distinct captive issuers (e.g., Ford Credit, GM Financial), mapping 70+ Reg AB II mandated fields to a unified target schema.
-- **Data Governance Layer (SQL/Excel):** Automated validation checks, field completeness monitoring, and month-over-month pool balance reconciliation to ensure data integrity.
-- **Analytics (Power BI):** Interactive dashboards modeling originations, delinquency roll rates, loss severity, and lease residual performance.
+Securitization tapes are large, issuer-specific and change format over time. Before anyone reports delinquency or losses on a pool, the pool balance has to roll forward cleanly from one month to the next. This project builds that check.
 
-## Repository Structure
-- `src/ingestion/`: Python scripts for downloading and parsing SEC EDGAR ABS-EE XML files.
-- `src/sql/ddl/`: SQL definitions for raw and normalized target schemas.
-- `src/sql/etl/`: SQL scripts for transforming and mapping raw issuer data.
-- `src/sql/validation/`: SQL queries for data quality checks and governance reporting.
-- `dashboards/`: Power BI setup guide for building the dashboard on the normalized tables.
-- `reconciliation/`: Excel templates for monthly pool balance reconciliations.
+## What it does and what it found
 
-## Getting Started
+- Pulls the newest ABS-EE asset data (EX-102 XML) for a Ford Credit trust from the SEC submissions API and streams it into a raw table (25 Reg AB II fields).
+- Maps the raw fields to a normalized loan table with credit tiers (`src/sql/etl/map_ford_credit.sql`).
+- Rolls each period's pool balance forward: prior balance, minus loans that paid off or charged off, minus scheduled and partial paydowns. Any remainder is `unexplained_change`, which should be zero after the first period.
+- Flags missing critical fields on active loans.
+- Writes the results to `src/reconciliation/Month_Over_Month_Reconciliation.xlsx`.
 
-### Prerequisites
-- Python 3.9+
-- SQLite3
-- Power BI Desktop (for dashboard visualization)
-- Python packages: `pandas`, `openpyxl`, `requests`
+If EDGAR can't be reached, the pipeline generates 20,000 mock loans over 6 monthly periods under the filing ID `MOCK_FILING_2023-A` so the steps still run. Check that filing ID before reading any figure as real issuer data.
 
-### Running the Pipeline
-To run the entire pipeline end-to-end (Data Ingestion -> ETL -> Validation -> Excel Reconciliation):
+## Architecture and stack
+
+| Step | File | Tools |
+|---|---|---|
+| Ingest ABS-EE XML | `src/ingestion/edgar_pull.py` | Python, requests, SQLite |
+| Raw and normalized schemas | `src/sql/ddl/` | SQL |
+| Mapping | `src/sql/etl/map_ford_credit.sql` | SQL |
+| Data quality and roll-forward checks | `src/sql/validation/reconciliation_checks.sql` | SQL |
+| Excel report | `src/reconciliation/generate_report.py` | pandas, openpyxl |
+| Orchestration and CI | `run_pipeline.py`, `.github/workflows/pipeline.yml` | Python, GitHub Actions |
+| Dashboard | `dashboards/PowerBI_Setup_Guide.md` | Power BI |
+
+## Run it locally
+
+Requires Python 3.9+.
 
 ```bash
+git clone https://github.com/atharvasathaye/auto-finance-dashboard.git
+cd auto-finance-dashboard
 pip install -r requirements.txt
-python run_pipeline.py
+python run_pipeline.py      # builds data/auto_finance.db and the Excel report
+pip install pytest && pytest
 ```
 
-This master script will:
-1. Initialize the SQLite database schemas (`raw` and `normalized`).
-2. Query the SEC EDGAR API for ABS-EE XML filings (or generate realistic fallback data if unavailable).
-3. Execute the SQL ETL scripts to normalize the data and map credit tiers.
-4. Run Data Governance checks and generate the `Month_Over_Month_Reconciliation.xlsx` report via Pandas.
+Then follow `dashboards/PowerBI_Setup_Guide.md` to connect Power BI Desktop to `data/auto_finance.db`.
 
-### Power BI
-Check the `dashboards/` directory for the `PowerBI_Setup_Guide.md` on how to connect Power BI to the resulting `data/auto_finance.db` and build the visualizations.
+## Next steps
 
+- Add a second captive issuer (for example GM Financial) to test the mapping against a different tape layout.
+- Add delinquency roll rates and loss severity to the normalized layer.
+
+## Data
+
+All inputs are public SEC EDGAR filings. No employer or client data is used.
+
+## Author
+
+Atharva Sathaye
