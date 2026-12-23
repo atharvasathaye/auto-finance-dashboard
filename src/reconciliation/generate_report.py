@@ -48,11 +48,8 @@ def generate_reconciliation_report(db_path, output_path):
                 max_length = 0
                 column = col[0].column_letter # Get the column name
                 for cell in col:
-                    try:
-                        if len(str(cell.value)) > max_length:
-                            max_length = len(str(cell.value))
-                    except:
-                        pass
+                    if cell.value is not None:
+                        max_length = max(max_length, len(str(cell.value)))
                 adjusted_width = (max_length + 2)
                 worksheet.column_dimensions[column].width = adjusted_width
 
