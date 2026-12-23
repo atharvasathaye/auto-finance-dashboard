@@ -57,6 +57,7 @@ def generate_reconciliation_report(db_path, output_path):
         
     except Exception as e:
         logging.error(f"Failed to generate report: {e}")
+        raise
     finally:
         if 'conn' in locals():
             conn.close()
